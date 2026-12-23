@@ -1,118 +1,40 @@
-// Refund flow — EIP-3009 receiveWithAuthorization
-//
-// After a capture (or charge) the merchant can refund up to the full
-// captured amount back to the payer, as long as refund_expiry has not
-// passed.
-//
-// Uses EIP-3009 receiveWithAuthorization — no ERC-20 approve() step needed.
-// The refund_prepare endpoint is a two-phase flow:
-//
-//   Phase 1 — send only `amount` → returns a signing_prepare (EIP-3009).
-//             Sign it off-chain to get v, r, s.
-//   Phase 2 — send `amount` + v, r, s → returns the unsigned refund tx.
-//             Sign and submit via refund().
-//
-// On-chain flow:
-//
-//   payee signs EIP-3009   → refund()   funds move payee → payer
-//
-// Run:
-//
-//   cargo run --example 03_refund
+//! Refund, all or in part, in two phases: sign an authorization, then the transaction.
+//!
+//!     cargo run --example 03_refund -- <payment id> <amount>
 
-use rail0::{ClientOptions, Rail0Client, Rail0Error, RefundPayloadRequest, SubmitTransactionRequest};
+use rail0::*;
+
+// Public Hardhat test key. Never put a real key in the code.
+const MERCHANT_KEY: &str = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 
 #[tokio::main]
-async fn main() {
-    let client = Rail0Client::new(ClientOptions {
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [id, amount] = &args[..] else {
+        panic!("usage: 03_refund <payment id> <amount>");
+    };
+    let key: PrivateKey = MERCHANT_KEY.parse()?;
+    let merchant = Rail0Client::new(ClientOptions {
         base_url: "https://api.rail0.xyz".into(),
         ..Default::default()
     });
+    merchant.auth.login(&key, "api.rail0.xyz", 1).await?;
+    let payment = merchant.payments.get(id).await?;
 
-    // Assume the payment was previously created and captured.
-    let payment_id = "0xdeadbeef00000000000000000000000000000000000000000000000000000002";
+    // 1. The authorization that lets RAIL0 take the refund from the merchant's wallet.
+    let mut params = PrepareRequest {
+        amount: Some(amount.clone()),
+        ..Default::default()
+    };
+    let phase1 = merchant.payments.refund_prepare(id, &params, None).await?;
+    let signature = sign_refund(&key, &phase1, &payment, amount)?;
 
-    // ----------------------------------------------------------------
-    // Phase 1 — Get the EIP-3009 signing payload
-    // ----------------------------------------------------------------
-
-    let phase1 = client
-        .payments
-        .refund_prepare(
-            payment_id,
-            &RefundPayloadRequest {
-                amount: "50000000".into(),
-                v: None,
-                r: None,
-                s: None,
-            },
-        )
-        .await
-        .unwrap_or_else(|e| panic!("refund_prepare phase 1: {e}"));
-
-    println!("Phase 1 — sign this payload off-chain:");
-    println!("  unsigned_transaction: {}", phase1.unsigned_transaction.as_deref().unwrap_or(""));
-
-    // Payee signs the EIP-3009 payload off-chain to obtain v, r, s:
-    //
-    //   let key = rail0::hex_to_private_key("0xYourPrivateKey").unwrap();
-    //   let sig = rail0::sign_transfer_with_authorization(&rail0::SignTransferParams {
-    //       private_key: key,
-    //       from: "0xPayeeAddress".into(),
-    //       to:   contract_address,
-    //       value: 50_000_000,
-    //       valid_after:  0,
-    //       valid_before: 9_999_999_999,
-    //       nonce: ...,
-    //       token_domain: ...,
-    //   }).unwrap();
-
-    let (v, r, s) = (27u8,
-        "0x1111111111111111111111111111111111111111111111111111111111111111",
-        "0x2222222222222222222222222222222222222222222222222222222222222222");
-
-    // ----------------------------------------------------------------
-    // Phase 2 — Get the unsigned refund transaction
-    // ----------------------------------------------------------------
-
-    let phase2 = client
-        .payments
-        .refund_prepare(
-            payment_id,
-            &RefundPayloadRequest {
-                amount: "50000000".into(),
-                v: Some(v),
-                r: Some(r.into()),
-                s: Some(s.into()),
-            },
-        )
-        .await
-        .unwrap_or_else(|e| panic!("refund_prepare phase 2: {e}"));
-
-    println!("Phase 2 — unsigned refund tx ready for signing");
-
-    // Payee signs phase2.unsigned_transaction offline, then submits:
-    //   let signed_refund = payee_wallet.sign_transaction(&phase2.unsigned_transaction);
-    let signed_refund = "0x02f8..."; // placeholder
-
-    let refund_resp = client
-        .payments
-        .refund(
-            payment_id,
-            &SubmitTransactionRequest { signed_transaction: signed_refund.into() },
-        )
-        .await
-        .unwrap_or_else(|e| {
-            if let Rail0Error::Api { code, message, .. } = &e {
-                panic!("Refund failed [{code}]: {message}");
-            }
-            panic!("refund: {e}");
-        });
-
-    println!(
-        "Refunded: id={} status={}",
-        refund_resp.rail0_id,
-        refund_resp.status
-    );
-    let _ = phase2;
+    // 2. The transaction. The reason and the note are stored by this call.
+    params.signature = Some(signature.to_hex());
+    params.reason = Some(RefundReason::Returned.to_string());
+    let phase2 = merchant.payments.refund_prepare(id, &params, None).await?;
+    let operation = TransactionOperation::Refund;
+    let raw = sign_transaction(&key, &phase2, &payment, operation, Some(amount))?;
+    println!("{}", merchant.payments.refund(id, &raw).await?.status);
+    Ok(())
 }

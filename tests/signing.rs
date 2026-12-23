@@ -1,248 +1,376 @@
-/// EIP-712 / EIP-3009 signing tests.
-///
-/// Fixtures mirror rail0-go/test/signing_test.go and rail0-ts/test/signing.test.ts
-/// so all three SDKs produce identical signatures for the same inputs.
-use rail0::{
-    hex_to_private_key, sign_authorize, sign_charge, sign_transfer_with_authorization,
-    SignPaymentParams, SignTransferParams, TokenDomain,
-    PaymentConfig,
-};
+mod common;
 
-// Anvil account #0 — widely used test key, never use in production.
-const PRIVATE_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
-const PAYER: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
-const CONTRACT: &str = "0x5FbDB2315678afecb367f032d93F642f64180aa3";
-const TOKEN: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
-const NONCE: &str = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+use common::{key, read, refused, vectors};
+use rail0::*;
+use serde_json::{json, Value};
 
-fn domain() -> TokenDomain {
-    TokenDomain {
-        name: "USD Coin".into(),
-        version: "2".into(),
-        chain_id: 8453,
-        verifying_contract: TOKEN.into(),
+const OTHER: &str = "0x9999999999999999999999999999999999999999";
+
+fn payment() -> PaymentDetail {
+    read(&vectors()["payment"])
+}
+
+fn payment_with(field: &str, value: Value) -> PaymentDetail {
+    let mut payment = vectors()["payment"].clone();
+    payment[field] = value;
+    read(&payment)
+}
+
+fn unsigned(operation: &str) -> String {
+    let text = &vectors()["transactions"][operation]["unsigned"];
+    text.as_str().unwrap().to_owned()
+}
+
+fn prepared(unsigned: String) -> Transaction {
+    Transaction {
+        unsigned_transaction: Some(unsigned),
+        ..Default::default()
     }
 }
 
-fn payment() -> PaymentConfig {
-    PaymentConfig {
-        payer: PAYER.into(),
-        payee: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8".into(),
-        token: TOKEN.into(),
-        max_amount: "100000000".into(),
-        authorization_expiry: 9_999_999_999,
-        refund_expiry: 9_999_999_999,
-        fee_bps: 0,
-        fee_receiver: "0x0000000000000000000000000000000000000000".into(),
+fn amount_for(operation: &str) -> Option<&'static str> {
+    matches!(operation, "capture" | "refund").then_some("0.5")
+}
+
+/// JSON text with some fields replaced.
+fn patched(text: &str, changes: &Value) -> String {
+    let mut tx: Value = serde_json::from_str(text).unwrap();
+    for (name, value) in changes.as_object().unwrap() {
+        tx[name] = value.clone();
+    }
+    tx.to_string()
+}
+
+// ── Same bytes as the TypeScript SDK ─────────────────────────────────
+
+#[test]
+fn keys() {
+    let v = vectors();
+    assert_eq!(key().address(), v["address"]);
+    let bare = &v["private_key"].as_str().unwrap()[2..];
+    assert_eq!(bare.parse::<PrivateKey>().unwrap().address(), v["address"]);
+    for bad in ["0x1".into(), "zz".repeat(32), "0".repeat(64), "".into()] {
+        let message = bad.parse::<PrivateKey>().unwrap_err().to_string();
+        assert!(bad.is_empty() || !message.contains(&bad), "{message}");
+    }
+    let shown = format!("{:?}", key());
+    assert!(!shown.contains(&bare[..8]), "{shown}");
+}
+
+#[test]
+fn authorization_signatures() {
+    for kind in ["receive", "transfer"] {
+        let v = &vectors()[kind];
+        let payload = &v["payload"];
+        let checked = sign_signing_payload(&key(), Some(payload), &payment(), None).unwrap();
+        assert_eq!(checked.to_hex(), v["signature"]);
+
+        let created = PaymentDetail {
+            signing_payload: Some(payload.clone()),
+            ..payment()
+        };
+        let signed = sign_payment(&key(), &created, Some("1")).unwrap();
+        assert_eq!(signed, checked);
+
+        let phase1 = Transaction {
+            signing_payload: Some(payload.clone()),
+            ..Default::default()
+        };
+        let signed = sign_refund(&key(), &phase1, &payment(), "1.00").unwrap();
+        assert_eq!(signed, checked);
+
+        let m = &payload["message"];
+        let message = Eip3009Message {
+            from: read(&m["from"]),
+            to: read(&m["to"]),
+            value: read(&m["value"]),
+            valid_after: 0,
+            valid_before: 2_000_000_000,
+            nonce: read(&m["nonce"]),
+        };
+        let raw = match kind {
+            "receive" => sign_receive_with_authorization,
+            _ => sign_transfer_with_authorization,
+        };
+        let domain: Eip712Domain = read(&payload["domain"]);
+        assert_eq!(raw(&key(), &domain, &message).unwrap(), checked);
+        let bad = Eip3009Message {
+            nonce: "0x12".into(),
+            ..message
+        };
+        assert!(raw(&key(), &domain, &bad).is_err());
     }
 }
 
-// ================================================================
-//  hex_to_private_key
-// ================================================================
-
 #[test]
-fn hex_to_private_key_roundtrip() {
-    let key = hex_to_private_key(PRIVATE_KEY).unwrap();
-    assert_eq!(key.len(), 32);
+fn transaction_signatures() {
+    let v = vectors();
+    let operations = v["transactions"].as_object().unwrap();
+    assert_eq!(operations.len(), RAIL0_FUNCTION_SIGNATURES.len());
+    for (operation, v) in operations {
+        let raw = sign_transaction(
+            &key(),
+            &prepared(unsigned(operation)),
+            &payment(),
+            operation.as_str(),
+            amount_for(operation),
+        );
+        assert_eq!(raw.unwrap(), v["raw"], "{operation}");
+    }
 }
 
 #[test]
-fn hex_to_private_key_without_prefix() {
-    let without = &PRIVATE_KEY[2..];
-    let key = hex_to_private_key(without).unwrap();
-    assert_eq!(key.len(), 32);
-    assert_eq!(key, hex_to_private_key(PRIVATE_KEY).unwrap());
-}
-
-#[test]
-fn hex_to_private_key_bad_hex_errors() {
-    assert!(hex_to_private_key("0xnothex").is_err());
-}
-
-#[test]
-fn hex_to_private_key_wrong_length_errors() {
-    assert!(hex_to_private_key("0xdeadbeef").is_err());
-}
-
-// ================================================================
-//  sign_transfer_with_authorization
-// ================================================================
-
-#[test]
-fn sign_transfer_produces_v_27_or_28() {
-    let key = hex_to_private_key(PRIVATE_KEY).unwrap();
-    let sig = sign_transfer_with_authorization(
-        &key,
-        &domain(),
-        SignTransferParams {
-            from: PAYER.into(),
-            to: CONTRACT.into(),
-            value: 50_000_000,
-            valid_after: None,
-            valid_before: 9_999_999_999,
-            nonce: NONCE.into(),
-        },
-    )
-    .unwrap();
-    assert!(sig.v == 27 || sig.v == 28, "v must be 27 or 28, got {}", sig.v);
-}
-
-#[test]
-fn sign_transfer_r_and_s_are_hex_bytes32() {
-    let key = hex_to_private_key(PRIVATE_KEY).unwrap();
-    let sig = sign_transfer_with_authorization(
-        &key,
-        &domain(),
-        SignTransferParams {
-            from: PAYER.into(),
-            to: CONTRACT.into(),
-            value: 50_000_000,
-            valid_after: None,
-            valid_before: 9_999_999_999,
-            nonce: NONCE.into(),
-        },
-    )
-    .unwrap();
-    assert!(sig.r.starts_with("0x"), "r must start with 0x");
-    assert_eq!(sig.r.len(), 66, "r must be 66 chars (0x + 32 bytes)");
-    assert!(sig.s.starts_with("0x"), "s must start with 0x");
-    assert_eq!(sig.s.len(), 66, "s must be 66 chars");
-}
-
-#[test]
-fn sign_transfer_is_deterministic() {
-    let key = hex_to_private_key(PRIVATE_KEY).unwrap();
-    let params = || SignTransferParams {
-        from: PAYER.into(),
-        to: CONTRACT.into(),
-        value: 50_000_000,
-        valid_after: None,
-        valid_before: 9_999_999_999,
-        nonce: NONCE.into(),
+fn payout_signature() {
+    let v = &vectors()["payout"];
+    let payout: Payout = read(&v["payout"]);
+    let destination = PayoutDestination {
+        id: payout.destination_id.clone(),
+        chain_id: payout.chain_id,
+        token: payout.token.clone(),
+        address: payout.address.clone(),
+        ..Default::default()
     };
-    let sig1 = sign_transfer_with_authorization(&key, &domain(), params()).unwrap();
-    let sig2 = sign_transfer_with_authorization(&key, &domain(), params()).unwrap();
-    assert_eq!(sig1.v, sig2.v);
-    assert_eq!(sig1.r, sig2.r);
-    assert_eq!(sig1.s, sig2.s);
-}
-
-#[test]
-fn sign_transfer_changes_with_different_amount() {
-    let key = hex_to_private_key(PRIVATE_KEY).unwrap();
-    let make = |value: u128| {
-        sign_transfer_with_authorization(
-            &key,
-            &domain(),
-            SignTransferParams {
-                from: PAYER.into(),
-                to: CONTRACT.into(),
-                value,
-                valid_after: None,
-                valid_before: 9_999_999_999,
-                nonce: NONCE.into(),
-            },
-        )
-        .unwrap()
+    let checks = PayoutChecks {
+        destination: Some(&destination),
+        amount: Some("11.00"),
+        decimals: Some(6),
+        max_amount: Some("11000000"),
     };
-    let sig1 = make(50_000_000);
-    let sig2 = make(25_000_000);
-    assert_ne!(sig1.r, sig2.r);
+    let raw = sign_payout_transaction(&key(), &payout, &checks);
+    assert_eq!(raw.unwrap(), v["raw"]);
 }
 
-// ================================================================
-//  sign_authorize
-// ================================================================
+// ── What is refused ──────────────────────────────────────────────────
 
 #[test]
-fn sign_authorize_valid_signature() {
-    let key = hex_to_private_key(PRIVATE_KEY).unwrap();
-    let sig = sign_authorize(&SignPaymentParams {
-        private_key: key,
-        payment: payment(),
-        amount: 50_000_000,
-        nonce: NONCE.into(),
-        contract_address: CONTRACT.into(),
-        token_domain: domain(),
-    })
-    .unwrap();
-    assert!(sig.v == 27 || sig.v == 28);
-    assert_eq!(sig.r.len(), 66);
-    assert_eq!(sig.s.len(), 66);
+fn refused_transactions() {
+    let call = |selector: &str, zeros| format!("0x{selector}{}", "0".repeat(zeros));
+    for (changes, message) in [
+        (json!({"value": 1}), "attaches native currency"),
+        (json!({"value": "0x1"}), "attaches native currency"),
+        (json!({"value": false}), "attaches native currency"),
+        (json!({"chain_id": 1}), "targets chain 1"),
+        (
+            json!({"chain_id": null}),
+            "but this payment is on chain 84532",
+        ),
+        (json!({"from": OTHER}), "but the signing key is"),
+        (json!({"to": null}), "deploys a contract"),
+        (json!({"to": ""}), "deploys a contract"),
+        (json!({"to": "0x12"}), "is not an address"),
+        (json!({"to": OTHER}), "this payment's RAIL0 contract is"),
+        (
+            json!({"data": null}),
+            "too short to carry a function selector",
+        ),
+        (json!({"data": "0xè9438554"}), "the calldata is not hex"),
+        (
+            json!({"data": call("095ea7b3", 128)}),
+            "the call is selector 0x095ea7b3",
+        ),
+        (
+            json!({"data": call("69438554", 10)}),
+            "too short to carry a paymentId",
+        ),
+        (json!({"gas_limit": "many"}), "malformed"),
+    ] {
+        let tx = prepared(patched(&unsigned("void"), &changes));
+        let raw = sign_transaction(&key(), &tx, &payment(), TransactionOperation::Void, None);
+        refused(raw, message);
+    }
 }
 
 #[test]
-fn sign_authorize_is_deterministic() {
-    let key = hex_to_private_key(PRIVATE_KEY).unwrap();
-    let params = || SignPaymentParams {
-        private_key: key.clone(),
-        payment: payment(),
-        amount: 50_000_000,
-        nonce: NONCE.into(),
-        contract_address: CONTRACT.into(),
-        token_domain: domain(),
+fn refused_operations_and_amounts() {
+    let check = |prepared: &str, operation: &str, amount, payment: &PaymentDetail| {
+        verify_unsigned_transaction(Some(&unsigned(prepared)), payment, operation, amount, None)
     };
-    assert_eq!(sign_authorize(&params()).unwrap().r, sign_authorize(&params()).unwrap().r);
+    let p = &payment();
+    refused(
+        check("capture", "void", None, p),
+        "the call is capture() but you asked to void",
+    );
+    refused(
+        check("capture", "capture", None, p),
+        "without the amount you asked for",
+    );
+    refused(
+        check("capture", "capture", Some("0.4"), p),
+        "capture 500000 base units but you asked for 400000",
+    );
+    refused(
+        check("capture", "capture", Some("0.50000000"), p),
+        "8 decimal places",
+    );
+    refused(check("void", "approve", None, p), "no known RAIL0 function");
+
+    for (field, value, message) in [
+        (
+            "rail0_contract",
+            json!(null),
+            "without the payment's rail0_contract",
+        ),
+        ("chain_id", json!(null), "without the payment's chain_id"),
+        ("decimals", json!(null), "decimals are unknown"),
+        (
+            "rail0_id",
+            json!(format!("0x{}", "ee".repeat(32))),
+            "acts on payment",
+        ),
+    ] {
+        refused(
+            check("refund", "refund", Some("0.5"), &payment_with(field, value)),
+            message,
+        );
+    }
+    for (bad, message) in [
+        (Some("{"), "not valid JSON"),
+        (Some("[]"), "not an object"),
+        (None, "no unsigned transaction"),
+    ] {
+        refused(
+            verify_unsigned_transaction(bad, p, "void", None, None),
+            message,
+        );
+    }
 }
 
-// ================================================================
-//  sign_charge
-// ================================================================
-
 #[test]
-fn sign_charge_valid_signature() {
-    let key = hex_to_private_key(PRIVATE_KEY).unwrap();
-    let sig = sign_charge(&SignPaymentParams {
-        private_key: key,
-        payment: payment(),
-        amount: 25_000_000,
-        nonce: NONCE.into(),
-        contract_address: CONTRACT.into(),
-        token_domain: domain(),
-    })
-    .unwrap();
-    assert!(sig.v == 27 || sig.v == 28);
-    assert_eq!(sig.r.len(), 66);
+fn refused_payloads() {
+    let payload = &vectors()["receive"]["payload"];
+    for (pointer, value, message) in [
+        ("/primaryType", json!("Permit"), "is not an EIP-3009"),
+        (
+            "/types/EIP712Domain/0/type",
+            json!("bytes"),
+            "not exactly the token's domain",
+        ),
+        (
+            "/types/ReceiveWithAuthorization/0/name",
+            json!("to"),
+            "not exactly the EIP-3009 struct",
+        ),
+        ("/message/from", json!(OTHER), "but the signing key is"),
+        ("/message/to", json!(OTHER), "this payment's RAIL0 contract"),
+        (
+            "/message/value",
+            json!("1000001"),
+            "for 1000001 base units but you asked for 1000000",
+        ),
+        (
+            "/message/value",
+            json!(null),
+            "base units but you asked for",
+        ),
+        ("/message/nonce", json!("0x12"), "malformed"),
+        ("/domain/chainId", json!(1), "scoped to chain 1"),
+        ("/domain/verifyingContract", json!(OTHER), "against token"),
+        ("/domain", json!(null), "no domain or message"),
+    ] {
+        let mut payload = payload.clone();
+        *payload.pointer_mut(pointer).unwrap() = value;
+        refused(
+            sign_signing_payload(&key(), Some(&payload), &payment(), None),
+            message,
+        );
+    }
+    let mut extra = payload.clone();
+    extra["types"]["Extra"] = json!([]);
+    refused(
+        verify_signing_payload(Some(&extra), &payment(), None, None),
+        "which an EIP-3009 authorization does not use",
+    );
+
+    refused(
+        verify_signing_payload(None, &payment(), None, None),
+        "no signing payload",
+    );
+    refused(
+        verify_signing_payload(Some(payload), &payment(), Some("0.5"), None),
+        "you asked for 500000",
+    );
+    for field in ["chain_id", "token", "rail0_contract", "amount"] {
+        let payment = payment_with(field, json!(null));
+        refused(
+            verify_signing_payload(Some(payload), &payment, None, None),
+            "cannot check",
+        );
+    }
 }
 
 #[test]
-fn sign_charge_differs_from_authorize_with_same_nonce() {
-    // Same nonce but different amounts should produce different signatures.
-    let key = hex_to_private_key(PRIVATE_KEY).unwrap();
-    let base = SignPaymentParams {
-        private_key: key,
-        payment: payment(),
-        amount: 50_000_000,
-        nonce: NONCE.into(),
-        contract_address: CONTRACT.into(),
-        token_domain: domain(),
+fn refused_payouts() {
+    let source = &vectors()["payout"]["payout"];
+    let good: Payout = read(source);
+    let data = |fill: &str, length| json!({"data": format!("0xa9059cbb{}", fill.repeat(length))});
+    for (changes, message) in [
+        (json!({"value": 1}), "attaches native currency"),
+        (json!({"chain_id": 1}), "targets chain 1"),
+        (json!({"to": OTHER}), "this payout's token is"),
+        (
+            json!({"data": format!("0x095ea7b3{}", "0".repeat(128))}),
+            "not transfer(address,uint256)",
+        ),
+        (data("0", 64), "too short for a transfer"),
+        (data("0", 130), "after the transfer's arguments"),
+        (data("f", 128), "left-padded"),
+        (data("0", 128), "but the payout's destination is"),
+    ] {
+        let payout = Payout {
+            unsigned_transaction: Some(patched(
+                good.unsigned_transaction.as_ref().unwrap(),
+                &changes,
+            )),
+            ..good.clone()
+        };
+        refused(
+            sign_payout_transaction(&key(), &payout, &PayoutChecks::default()),
+            message,
+        );
+    }
+
+    for (amount, decimals, max_amount, message) in [
+        (Some("10"), None, None, "decimals are unknown"),
+        (Some("10"), Some(6), None, "you asked for 10000000"),
+        (
+            None,
+            None,
+            Some("10999999"),
+            "more than the 10999999 allowed",
+        ),
+        (None, None, Some("11.0"), "is not base units"),
+    ] {
+        let checks = PayoutChecks {
+            amount,
+            decimals,
+            max_amount,
+            destination: None,
+        };
+        refused(sign_payout_transaction(&key(), &good, &checks), message);
+    }
+
+    for (field, value, message) in [
+        ("address", json!(OTHER), "address is 0x9999"),
+        ("id", json!("d2"), "not d2"),
+        ("chain_id", json!(null), "destination is on chain 0"),
+        ("token", json!(OTHER), "the destination takes"),
+    ] {
+        let mut destination = source.clone();
+        destination["id"] = source["destination_id"].clone();
+        destination["status"] = json!("verified");
+        destination[field] = value;
+        let checks = PayoutChecks {
+            destination: Some(&read(&destination)),
+            ..Default::default()
+        };
+        refused(sign_payout_transaction(&key(), &good, &checks), message);
+    }
+    let signed = Payout {
+        unsigned_transaction: None,
+        ..good
     };
-    let auth = sign_authorize(&base).unwrap();
-    let mut charge_params = base.clone();
-    charge_params.amount = 25_000_000;
-    let charge = sign_charge(&charge_params).unwrap();
-    assert_ne!(auth.r, charge.r);
-}
-
-// ================================================================
-//  stablecoins
-// ================================================================
-
-#[test]
-fn eip3009_tokens_base_contains_usdc() {
-    let tokens = rail0::eip3009_tokens("base");
-    assert!(tokens.iter().any(|t| t.symbol == "USDC"));
-}
-
-#[test]
-fn eip3009_tokens_unknown_chain_returns_empty() {
-    let tokens = rail0::eip3009_tokens("unknown-chain");
-    assert!(tokens.is_empty());
-}
-
-#[test]
-fn chain_info_returns_correct_chain_id() {
-    assert_eq!(rail0::chain_info("base").unwrap().chain_id, 8453);
-    assert_eq!(rail0::chain_info("ethereum").unwrap().chain_id, 1);
+    refused(
+        verify_payout_transaction(&signed, &PayoutChecks::default(), None),
+        "no unsigned transaction",
+    );
 }

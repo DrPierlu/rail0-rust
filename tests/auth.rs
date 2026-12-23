@@ -1,167 +1,125 @@
-/// Authentication tests: nonce, verify, full SIWE login flow, and signing utilities.
-///
-/// All HTTP is intercepted by a local mockito server — no real network calls.
-use rail0::{ClientOptions, Rail0Client};
+mod common;
 
-/// Hardhat key #0 private key bytes.
-const HARDHAT_KEY: &[u8] =
-    &hex_literal(b"ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
-const HARDHAT_ADDRESS: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
+use common::{client, key, vectors};
+use rail0::*;
+use serde_json::{json, Value};
 
-/// Compile-time hex decode for a 32-byte key literal (64 hex chars, no 0x prefix).
-const fn hex_literal(s: &[u8]) -> [u8; 32] {
-    assert!(s.len() == 64, "expected 64 hex chars");
-    let mut out = [0u8; 32];
-    let mut i = 0;
-    while i < 32 {
-        let hi = nibble(s[i * 2]);
-        let lo = nibble(s[i * 2 + 1]);
-        out[i] = (hi << 4) | lo;
-        i += 1;
-    }
-    out
-}
-
-const fn nibble(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => panic!("invalid hex digit"),
-    }
-}
-
-fn make_client(server_url: &str) -> Rail0Client {
-    Rail0Client::new(ClientOptions {
-        base_url: server_url.into(),
-        ..Default::default()
-    })
-}
-
-// ================================================================
-//  Routing
-// ================================================================
-
-#[tokio::test]
-async fn get_nonce_routes_to_correct_path() {
-    let mut server = mockito::Server::new_async().await;
-    let mock = server
-        .mock("POST", "/nonces")
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(r#"{"nonce":"test-nonce","expires_at":"2099-01-01T00:00:00Z"}"#)
-        .create_async()
-        .await;
-
-    let res = make_client(&server.url()).auth.get_nonce().await.unwrap();
-    assert_eq!(res.nonce, "test-nonce");
-    mock.assert_async().await;
-}
-
-#[tokio::test]
-async fn verify_posts_to_auth() {
-    let mut server = mockito::Server::new_async().await;
-    let mock = server
-        .mock("POST", "/auth")
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(
-            r#"{"token":"jwt-token","address":"0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","account_id":"uuid-123","expires_at":"2099-01-01T00:00:00Z"}"#,
-        )
-        .create_async()
-        .await;
-
-    let res = make_client(&server.url())
-        .auth
-        .verify("some message", "0xdeadbeef")
-        .await
-        .unwrap();
-    assert_eq!(res.token, "jwt-token");
-    assert_eq!(res.account_id, "uuid-123");
-    mock.assert_async().await;
-}
-
-// ================================================================
-//  Full SIWE login flow
-// ================================================================
-
-#[tokio::test]
-async fn login_performs_full_siwe_flow() {
-    let mut server = mockito::Server::new_async().await;
-
-    // Step 1: POST /nonces
-    let nonce_mock = server
-        .mock("POST", "/nonces")
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(r#"{"nonce":"flow-nonce","expires_at":"2099-01-01T00:00:00Z"}"#)
-        .expect(1)
-        .create_async()
-        .await;
-
-    // Step 2: POST /auth — capture the body for assertion
-    let captured_body = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let captured_clone = std::sync::Arc::clone(&captured_body);
-
-    let auth_mock = server
-        .mock("POST", "/auth")
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(
-            r#"{"token":"flow-jwt","address":"0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","account_id":"uuid-flow","expires_at":"2099-01-01T00:00:00Z"}"#,
-        )
-        .with_body_from_request(move |req| {
-            *captured_clone.lock().unwrap() = String::from_utf8_lossy(req.body().expect("body")).to_string();
-            r#"{"token":"flow-jwt","address":"0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","account_id":"uuid-flow","expires_at":"2099-01-01T00:00:00Z"}"#
-                .into()
+#[test]
+fn message_matches_the_typescript_sdk() {
+    let v = vectors();
+    let build = |statement| {
+        build_siwe_message(&SiweMessage {
+            domain: "api.rail0.xyz",
+            address: v["address"].as_str().unwrap(),
+            uri: "http://api.rail0.xyz",
+            chain_id: 1,
+            nonce: "abc12345",
+            statement,
+            issued_at: Some("2026-01-01T00:00:00Z"),
         })
-        .expect(1)
+    };
+    assert_eq!(build(""), v["siwe"]["plain"]);
+    assert_eq!(build(LOGIN_STATEMENT), v["siwe"]["login"]);
+}
+
+async fn nonces(server: &mut mockito::Server) {
+    let body = json!({"nonce": "abc12345", "expires_at": "2026-01-01T00:05:00Z"});
+    server
+        .mock("POST", "/auth/nonces")
+        .with_body(body.to_string())
+        .create_async()
+        .await;
+}
+
+/// Whether a request carries a proof signed by the test key, with these lines in its message.
+fn proves(request: &mockito::Request, lines: &[&str]) -> bool {
+    let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+    let message = body["message"].as_str().unwrap();
+    let sent: Vec<_> = message.split('\n').collect();
+    lines.iter().all(|line| sent.contains(line))
+        && body["signature"] == personal_sign(&key(), message).unwrap()
+}
+
+#[tokio::test]
+async fn login_installs_the_token() {
+    let mut server = mockito::Server::new_async().await;
+    nonces(&mut server).await;
+    let session = json!({"token": "jwt", "address": "0x", "account_id": null, "expires_at": "x"});
+    let auth = server
+        .mock("POST", "/auth")
+        .match_request(|request| {
+            proves(
+                request,
+                &[
+                    // The host alone in the domain, the port only in the URI.
+                    "localhost wants you to sign in with your Ethereum account:",
+                    LOGIN_STATEMENT,
+                    "URI: http://localhost:3000",
+                    "Chain ID: 84532",
+                ],
+            )
+        })
+        .with_body(session.to_string())
+        .create_async()
+        .await;
+    let next = server
+        .mock("GET", "/tokens")
+        .match_header("authorization", "Bearer jwt")
+        .with_body("[]")
         .create_async()
         .await;
 
-    let res = make_client(&server.url())
+    let c = client(&server.url());
+    let session = c.auth.login(&key(), "localhost:3000", 84532).await.unwrap();
+    assert_eq!(session.account_id, None);
+    c.tokens.list(&Default::default()).await.unwrap();
+    auth.assert_async().await;
+    next.assert_async().await;
+}
+
+#[tokio::test]
+async fn a_failed_verify_keeps_the_current_token() {
+    let mut server = mockito::Server::new_async().await;
+    let route = server
+        .mock("POST", "/auth")
+        .match_header("authorization", "Bearer old")
+        .with_status(401)
+        .with_body(r#"{"code": "invalid_nonce"}"#)
+        .expect(2)
+        .create_async()
+        .await;
+    let c = client(&server.url());
+    c.set_auth_token(Some("old"));
+    for _ in 0..2 {
+        let error = c.auth.verify("m", "s").await.unwrap_err();
+        assert_eq!(error.code(), Some("invalid_nonce"));
+    }
+    route.assert_async().await;
+}
+
+#[tokio::test]
+async fn other_proofs_have_their_own_statement() {
+    let mut server = mockito::Server::new_async().await;
+    nonces(&mut server).await;
+    let route = server
+        .mock("POST", "/auth/revoke_all")
+        .match_request(|request| proves(request, &[REVOKE_ALL_STATEMENT]))
+        .with_body(r#"{"revoked_all": true, "cutoff_at": "x"}"#)
+        .create_async()
+        .await;
+    let c = client(&server.url());
+    let proof = c
         .auth
-        .login(HARDHAT_KEY, "localhost")
+        .prove_address(&key(), "api.rail0.xyz", 1)
         .await
         .unwrap();
-
-    nonce_mock.assert_async().await;
-    auth_mock.assert_async().await;
-
-    // Parse captured POST body
-    let body_str = captured_body.lock().unwrap().clone();
-    let body: serde_json::Value = serde_json::from_str(&body_str).expect("POST body must be JSON");
-
-    let message = body["message"].as_str().expect("message field must be present");
-    let signature = body["signature"].as_str().expect("signature field must be present");
-
-    // Signature: 0x + 130 hex chars = 132 total
-    assert!(signature.starts_with("0x"), "signature must start with 0x");
-    assert_eq!(signature.len(), 132, "signature must be 132 chars (0x + 130 hex)");
-
-    // Message must contain the address and "Nonce:"
+    assert!(proof.message.contains(WALLET_LINK_STATEMENT));
     assert!(
-        message.contains(HARDHAT_ADDRESS),
-        "message must contain the signer address"
+        c.auth
+            .revoke_all(&key(), "api.rail0.xyz", 1)
+            .await
+            .unwrap()
+            .revoked_all
     );
-    assert!(message.contains("Nonce:"), "message must contain 'Nonce:'");
-
-    assert_eq!(res.token, "flow-jwt");
-}
-
-// ================================================================
-//  Signing utilities (unit tests — no HTTP)
-// ================================================================
-
-#[test]
-fn personal_sign_produces_correct_length() {
-    let sig = rail0::personal_sign(HARDHAT_KEY, "hello world").unwrap();
-    assert!(sig.starts_with("0x"), "signature must start with 0x");
-    assert_eq!(sig.len(), 132, "signature must be 132 chars (0x + 130 hex)");
-}
-
-#[test]
-fn private_key_to_address_returns_checksummed() {
-    let addr = rail0::private_key_to_address(HARDHAT_KEY).unwrap();
-    assert_eq!(addr, HARDHAT_ADDRESS);
+    route.assert_async().await;
 }

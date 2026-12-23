@@ -1,401 +1,278 @@
-# rail0-rust
+# rail0
 
-Rust SDK for the [RAIL0](https://github.com/commercelayer/rail0) stablecoin payment API.
+Rust SDK for the [RAIL0](https://github.com/commercelayer/rail0) stablecoin payment gateway: a typed async client for its REST API, plus the client-side signing of authorizations (EIP-3009) and transactions (EIP-1559). It follows the [TypeScript SDK](https://github.com/commercelayer/rail0-ts), with Rust names.
 
-RAIL0 is an immutable smart contract that brings the authorize → capture → refund lifecycle of card networks to stablecoin payments — no intermediaries, no protocol fees, no permission required. This SDK wraps the REST API that sits in front of the contract, giving you fully-typed access to every operation.
-
-## Requirements
-
-- Rust ≥ 1.75
-- Tokio async runtime
+It runs on [tokio](https://tokio.rs).
 
 ## Installation
 
+The crate is not on crates.io yet:
+
 ```toml
 [dependencies]
-rail0 = "0.1"
-tokio = { version = "1", features = ["full"] }
+rail0 = { git = "https://github.com/DrPierlu/rail0-rust" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ## Quick start
 
-```rust
-use rail0::{Rail0Client, ClientOptions, CreatePaymentRequest, PaymentInput,
-            PayerSignatureRequest, SubmitTransactionRequest};
+Every `/payments` route needs a session, and each party acts from its own: the **buyer** creates and signs the payment, the **merchant** authorizes and captures it. So a flow has two clients.
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = Rail0Client::new(ClientOptions {
+```rust,no_run
+use rail0::*;
+
+fn client() -> Rail0Client {
+    Rail0Client::new(ClientOptions {
         base_url: "https://api.rail0.xyz".into(),
         ..Default::default()
-    });
+    })
+}
 
-    // Step 1 — discover payment methods
-    let methods = client.merchants.payment_methods(1).await?;
-    let usdc = &methods[0]; // pick USDC on the target chain
+async fn pay(buyer_key: PrivateKey, merchant_key: PrivateKey) -> Result<()> {
+    let (buyer, merchant) = (client(), client());
+    buyer.auth.login(&buyer_key, "api.rail0.xyz", 1).await?;
+    merchant.auth.login(&merchant_key, "api.rail0.xyz", 1).await?;
 
-    // Step 2 — create payment intent
-    let resp = client.payments.create_payment(&CreatePaymentRequest {
-        payment: PaymentInput {
-            payer: "0xBuyer...".into(),
-            payee: usdc.wallet_address.clone(),
-            token: usdc.token_address.clone(),
-            amount: "50000000".into(), // 50 USDC (6 decimals)
-            ..Default::default()
-        },
-        chain_id: usdc.chain_id as i64,
-        mode: "authorize".into(),
-    }).await?;
+    // 1. The buyer creates the payment and signs it.
+    let request = CreatePaymentRequest {
+        chain_id: 5042002,
+        mode: PaymentMode::Authorize,
+        amount: "50.00".into(),
+        token: "0x3600000000000000000000000000000000000000".into(),
+        payer: buyer_key.address(),
+        payee: merchant_key.address(),
+        ..Default::default()
+    };
+    let created = buyer.payments.create(&request, None).await?;
+    let id = &created.rail0_id;
+    let signature = sign_payment(&buyer_key, &created, Some("50.00"))?;
+    buyer.payments.sign(id, &signature.to_hex()).await?;
 
-    // Step 3 — payer signs the EIP-3009 payload off-chain
-    let key = rail0::hex_to_private_key("0x...")?;
-    let sig = rail0::sign_authorize(&rail0::SignPaymentParams {
-        private_key:      key,
-        payment:          resp.payment.clone(),
-        amount:           resp.payment.amount.parse()?,
-        nonce:            resp.signing_payload.message.nonce.clone(),
-        contract_address: resp.rail0_contract.clone(),
-        token_domain: rail0::TokenDomain {
-            name: "USD Coin".into(), version: "2".into(),
-            chain_id: usdc.chain_id as i64,
-            verifying_contract: usdc.token_address.clone(),
-        },
-        valid_after: None, valid_before: None,
-    })?;
+    // 2. The merchant authorizes: prepare, sign, submit.
+    let payment = merchant.payments.get(id).await?;
+    let prepared = merchant.payments.authorize_prepare(id, None).await?;
+    let operation = TransactionOperation::Authorize;
+    let raw = sign_transaction(&merchant_key, &prepared, &payment, operation, None)?;
+    merchant.payments.authorize(id, &raw).await?;
 
-    // Step 4 — submit payer signature (single 65-byte hex string)
-    client.payments.sign(&resp.rail0_id, &PayerSignatureRequest {
-        signature: sig.to_hex(),
-    }).await?;
-
-    // Step 5 — payee fetches the unsigned authorize tx (payload step)
-    let tx = client.payments.authorize_payload(&resp.rail0_id).await?;
-    // sign tx.unsigned_transaction with payee's EIP-1559 key
-
-    // Step 6 — broadcast signed authorize tx (HTTP 202, async)
-    client.payments.authorize(&resp.rail0_id, &SubmitTransactionRequest {
-        signed_transaction: signed_bytes,
-    }).await?;
-
-    println!("authorized: {}", resp.rail0_id);
+    // 3. Once it is confirmed, the merchant captures, all or in part.
+    let prepared = merchant.payments.capture_prepare(id, "50.00", None).await?;
+    let operation = TransactionOperation::Capture;
+    let raw = sign_transaction(&merchant_key, &prepared, &payment, operation, Some("50.00"))?;
+    merchant.payments.capture(id, &raw).await?;
     Ok(())
 }
 ```
 
+A `PrivateKey` is parsed from hex: `"0x…".parse::<PrivateKey>()?`.
+
+Runnable programs are in [`examples/`](examples): authorize and capture, charge, refund, dispute, webhooks, payouts.
+
 ## Payment lifecycle
 
-Each operation follows the same two-step pattern:
+Every on-chain operation is a **prepare** (returns an `unsigned_transaction`) and a **submit** (answers at once: poll `payments.get` until `in_flight` is false).
 
-1. **Payload step** — `POST /payments/:id/operation/payload` — returns an unsigned EIP-1559 transaction. Sign it off-chain with the payee's key.
-2. **Submit step** — `POST /payments/:id/operation` with `SubmitTransactionRequest` — broadcasts the signed tx (HTTP 202, async). Poll `get()` until status leaves `"submitting"`.
+| Operation | Who | What it does |
+| --- | --- | --- |
+| `authorize` | merchant | Moves the funds to escrow |
+| `charge` | merchant | Takes the payment in one step, without escrow (mode `charge`) |
+| `capture` | merchant | Moves escrowed funds to the merchant, all or in part |
+| `void` | merchant | Returns the escrow to the buyer, only before any capture |
+| `release` | either | Returns what was not captured to the buyer, after the authorization expired |
+| `refund` | merchant | Returns captured or charged funds, all or in part |
+| `dispute`, `close_dispute` | buyer | Opens and closes a dispute. It moves no money |
 
-```text
-                            authorizationExpiry       refundExpiry
-                                   │                       │
-  ─────────────────────────────────┼───────────────────────┼──────▶ time
-   create → sign → authorize       │   capture / void       │   refund (EIP-3009)
-                                    │   release              │
-```
+A **refund** has two prepares: the first returns a `signing_payload`, the second takes its signature and returns the transaction ([example](examples/03_refund.rs)).
 
-| Operation | Caller | What it does |
-|-----------|--------|--------------|
-| `authorize_payload` + `authorize` | payee | Prepare + broadcast the authorize tx; funds move to escrow |
-| `charge_payload` + `charge` | payee | One-shot: authorize + capture with no escrow window |
-| `capture_payload` + `capture` | payee | Moves escrowed funds to the merchant |
-| `void_payload` + `void` | payee | Cancels the hold, returns funds to the payer |
-| `release_payload` + `release` | anyone | Reclaims escrow after `authorization_expiry` |
-| `refund_payload` + `refund` | payee | EIP-3009 `receiveWithAuthorization` refund (no ERC-20 approve needed) |
+A wallet that broadcasts by itself (MetaMask) reports the hash instead of submitting: `submit_by_hash`.
 
-## Contract addresses (v9)
+An id is the payment's uuid or its `rail0_id`. The last argument of a create and of a prepare is an idempotency key: pass one when you may repeat the call. Without it, a prepare repeated after the first transaction was sent opens a second one.
 
-| Network | Chain ID | Contract |
-|---------|----------|----------|
-| Arc Testnet | 5042002 | `0x0e393A626EfC45EBd030EBB997CDa207013C4364` |
-| Celo Sepolia | 44787 | `0x7337ce441e831ef2904b7B2f33507d655a4381d0` |
+## Amounts
 
-## API reference
-
-### `Rail0Client::new(opts)`
+You **send** human decimals (`"50.00"`) and **read** base units (`"50000000"`). Filters and `min_amount` are in base units too.
 
 ```rust
-let client = Rail0Client::new(ClientOptions {
-    base_url:    "https://api.rail0.xyz".into(),
-    headers:     [("Authorization".into(), "Bearer ...".into())].into(),
-    timeout:     Duration::from_secs(30),    // default 30s
-    max_retries: 3,                          // default 0 (no retry)
-    retry_delay: Duration::from_millis(200), // base delay, doubles each attempt
-    logger:      Some(rail0::debug_logger()),
-    ..Default::default()
-});
+use rail0::{format_amount, to_base_units};
+
+assert_eq!(to_base_units("1.50", 6).unwrap(), "1500000");
+assert_eq!(format_amount("1500000", 6), "1.5");
 ```
 
----
+`to_base_units` refuses more decimals than the token has. Payments carry their token's `decimals`.
 
-### Logging
+## Signing
 
-Pass any `Arc<dyn Fn(LogEntry) + Send + Sync>` as `logger` to receive structured log entries.
+| Function | Signs |
+| --- | --- |
+| `sign_payment(key, payment, amount)` | The buyer's authorization, from `payments.create` |
+| `sign_refund(key, prepared, payment, amount)` | The merchant's authorization, from the first `refund_prepare` |
+| `sign_transaction(key, prepared, payment, operation, amount)` | The transaction of any prepare |
+| `sign_payout_transaction(key, payout, checks)` | The transfer of a payout |
+| `sign_signing_payload(key, payload, payment, amount)` | Any `signing_payload` |
+| `sign_transfer_with_authorization`, `sign_receive_with_authorization` | An EIP-3009 message of your own, unchecked |
 
-```rust
-let client = Rail0Client::new(ClientOptions {
-    logger: Some(rail0::debug_logger()), // writes one line per request to stderr
-    ..Default::default()
-});
-```
+**What the gateway prepares is checked before your key signs it.** A compromised or misconfigured endpoint could otherwise have it sign anything: an authorization for the whole balance, a capture instead of a void. The signers compare chain, sender, recipient, function, payment id and amount with the payment you hold and the amount you typed, and return `Rail0Error::RefusedToSign` on the first difference, or when something cannot be compared. They add no request.
 
-Output:
-```text
-[rail0] GET 200 https://.../payments/0x... 87ms
-[rail0] ERROR POST https://.../payments/0x.../capture ! connection refused
-```
+- `amount` is required for a capture and a refund. Pass it to `sign_payment` too.
+- The recipient is compared with the payment's `rail0_contract`, which comes from the same gateway: pin the contract address yourself if you need more.
+- For a key that is not local (a KMS, a browser wallet), run the checks alone: `verify_signing_payload`, `verify_unsigned_transaction`, `verify_payout_transaction`.
 
-To integrate with `tracing`:
+## Client
 
-```rust
-let client = Rail0Client::new(ClientOptions {
-    logger: Some(Arc::new(|e: rail0::LogEntry| {
-        if e.error.is_some() {
-            tracing::error!(method = %e.method, url = %e.url, "rail0 request failed");
-        } else {
-            tracing::debug!(method = %e.method, status = ?e.status, ms = e.duration_ms);
+| Option | Default | |
+| --- | --- | --- |
+| `base_url` | | The gateway's URL |
+| `headers` | none | Sent with every request |
+| `timeout` | 30 s | For each attempt, its body included |
+| `max_retries` | 0 | Extra attempts for READS, after a network error |
+| `retry_delay` | 200 ms | Doubles each time |
+| `retry_on_429` | false | Wait and repeat a rate-limited request |
+| `retry_after_cap` | 60 s | The longest `Retry-After` to honor |
+| `logger` | none | Called once per attempt |
+| `client` | | Your own `reqwest::Client` |
+
+**A write is never repeated after a network error.** It may have been carried out although no answer came back: read the payment or the payout before sending it again. A success whose body is lost is an error too.
+
+`retry_on_429` covers writes too, because the gateway refuses those requests before running them. It is off by default since the wait holds the caller.
+
+`debug_logger()` prints one line per attempt. A logger of your own receives the **bodies** as well, tokens and signed transactions included: leave them out of any log you keep.
+
+### Sessions
+
+`auth.login(key, domain, chain_id)` signs in and installs the token on the client. The chain is 1, or one the gateway has active. With a wallet elsewhere, build the text with `build_siwe_message` and pass its signature to `auth.verify`, which installs the token too. Use a client per signed-in wallet: its clones share the session.
+
+`auth.logout()` ends the client's session, `auth.revoke(token)` any token you hold, `auth.revoke_all(key, domain, chain_id)` every session of a wallet.
+
+### Errors
+
+```rust,no_run
+use rail0::*;
+
+async fn capture(client: &Rail0Client, id: &str) {
+    match client.payments.capture_prepare(id, "50.00", None).await {
+        Ok(prepared) => println!("{:?}", prepared.unsigned_transaction),
+        Err(Rail0Error::Api(err)) => {
+            println!("{} {}", err.status, err.code); // branch on the code
+            println!("{:?}", err.detail); // a sentence for the user
+            println!("{:?}", err.hint()); // what to do next, when the SDK knows it
+            println!("{:?}", err.retry_after); // on a 429
         }
-    })),
-    ..Default::default()
-});
-```
-
----
-
-### `client.merchants`
-
-#### `.payment_methods(merchant_id)` → `Result<Vec<PaymentMethod>, Rail0Error>`
-
-Returns the active payment methods (chain + token + wallet) for a merchant.
-
-```rust
-let methods = client.merchants.payment_methods(1).await?;
-// methods[0].chain_id, .token_address, .wallet_address, .token_symbol, .chain_slug
-```
-
----
-
-### `client.payments`
-
-All methods are `async` and return `Result<T, Rail0Error>`.
-
-#### `.list()` → `Vec<PaymentResponse>`
-
-Lists payments for the authenticated account. Requires a bearer token in `ClientOptions::headers`.
-
-#### `.get(payment_id)` → `PaymentResponse`
-
-Fetches the current payment state (DB status + live on-chain escrow balances).
-
-```rust
-let res = client.payments.get(&payment_id).await?;
-// res.status, res.on_chain.capturable_amount, res.on_chain.refundable_amount
-```
-
-#### `.create_payment(params)` → `CreatePaymentResponse`
-
-Creates a payment intent. Returns `signing_payload` for the payer to sign, plus `rail0_contract`.
-
-#### `.sign(payment_id, params)` → `PayerSignatureResponse`
-
-Submits the payer's EIP-712 signature as a single 65-byte hex string.
-
-#### `.authorize_payload(payment_id)` → `PrepareTransactionResponse`
-
-Prepares the unsigned `authorize()` transaction. Called by the payee.
-
-#### `.authorize(payment_id, params)` → `AuthorizePaymentResponse`
-
-Broadcasts the signed authorize transaction (HTTP 202, async). Poll [`get`] until status leaves `"submitting"`.
-
-```rust
-let tx = client.payments.authorize_payload(&payment_id).await?;
-// sign tx.unsigned_transaction with payee's key
-client.payments.authorize(&payment_id, &SubmitTransactionRequest {
-    signed_transaction: signed_bytes,
-}).await?;
-```
-
-#### `.charge_payload(payment_id)` → `PrepareTransactionResponse`
-
-Prepares the unsigned charge transaction (one-shot authorize + capture, no escrow window).
-
-#### `.charge(payment_id, params)` → `ChargePaymentResponse`
-
-Broadcasts the signed charge transaction (HTTP 202, async).
-
-#### `.capture_payload(payment_id, params)` / `.capture(payment_id, params)`
-
-Build and broadcast the capture transaction. Partial captures are supported.
-
-```rust
-let tx = client.payments.capture_payload(&payment_id, &CapturePaymentRequest {
-    amount: "50000000".into(),
-}).await?;
-client.payments.capture(&payment_id, &SubmitTransactionRequest {
-    signed_transaction: signed,
-}).await?;
-```
-
-#### `.void_payload(payment_id)` / `.void(payment_id, params)`
-
-Build and broadcast the void transaction — releases all escrowed funds to the payer.
-
-#### `.release_payload(payment_id, params)` / `.release(payment_id, params)`
-
-Build and broadcast the release transaction. Set `caller_address` in `ReleaseRequest` for buyer-initiated release.
-
-```rust
-let tx = client.payments.release_payload(&payment_id, &ReleaseRequest {
-    caller_address: Some(buyer_address),
-}).await?;
-client.payments.release(&payment_id, &SubmitTransactionRequest {
-    signed_transaction: buyer_signed,
-}).await?;
-```
-
-#### `.refund_payload(payment_id, params)` → `PrepareTransactionResponse`
-
-Two-phase EIP-3009 `receiveWithAuthorization` refund. No ERC-20 `approve()` step required.
-
-**Phase 1** — set only `amount` in `RefundPayloadRequest`: returns the EIP-3009 signing payload. Sign off-chain to obtain `v`, `r`, `s`.
-
-**Phase 2** — set `amount` plus `v`, `r`, `s`: returns the unsigned on-chain refund transaction.
-
-```rust
-// Phase 1 — EIP-3009 signing payload
-let sig_payload = client.payments.refund_payload(&payment_id, &RefundPayloadRequest {
-    amount: "50000000".into(),
-    v: None, r: None, s: None,
-}).await?;
-// sign sig_payload.unsigned_transaction off-chain → v, r, s
-
-// Phase 2 — unsigned on-chain tx
-let tx = client.payments.refund_payload(&payment_id, &RefundPayloadRequest {
-    amount: "50000000".into(),
-    v: Some(27), r: Some(r_hex), s: Some(s_hex),
-}).await?;
-// sign tx.unsigned_transaction with payee's key
-client.payments.refund(&payment_id, &SubmitTransactionRequest {
-    signed_transaction: signed_bytes,
-}).await?;
-```
-
-#### `.refund(payment_id, params)` → `RefundPaymentResponse`
-
-Broadcasts the signed refund transaction (HTTP 202, async).
-
----
-
-## Off-chain signing
-
-RAIL0 uses EIP-3009 `transferWithAuthorization` — the payer signs off-chain and the API submits on their behalf (gasless for the payer).
-
-```rust
-let key = rail0::hex_to_private_key("0xYourPrivateKey...")?;
-let sig = rail0::sign_authorize(&rail0::SignPaymentParams {
-    private_key:      key,
-    payment:          resp.payment.clone(),
-    amount:           resp.payment.amount.parse()?,
-    nonce:            resp.signing_payload.message.nonce.clone(),
-    contract_address: resp.rail0_contract.clone(),
-    token_domain: rail0::TokenDomain {
-        name: "USD Coin".into(), version: "2".into(),
-        chain_id: 84532, verifying_contract: token.clone(),
-    },
-    valid_after: None, valid_before: None,
-})?;
-// sig.to_hex() → "0x..." (65-byte hex) — pass to sign()
-```
-
-Use `sign_charge` instead of `sign_authorize` when `mode: "charge"`.
-
----
-
-### Stablecoin registry
-
-```rust
-// All EIP-3009 tokens on Base (compatible with RAIL0)
-let tokens = rail0::eip3009_tokens("base");
-// tokens[0]: StablecoinToken { symbol: "USDC", address: "0x833...", decimals: 6 }
-
-// Chain metadata
-let info = rail0::chain_info("base").unwrap();
-println!("chain_id: {}", info.chain_id); // 8453
-```
-
----
-
-## Error handling
-
-Every non-2xx response is returned as `Rail0Error::Api`:
-
-```rust
-use rail0::Rail0Error;
-
-match client.payments.authorize(&payment_id, &params).await {
-    Err(Rail0Error::Api { status, code, message }) => {
-        eprintln!("HTTP {status}: [{code}] {message}");
+        Err(err) => println!("{err}"), // network, refused to sign, invalid input
     }
-    Err(Rail0Error::Http(e)) => eprintln!("network error: {e}"),
-    Err(e) => eprintln!("other error: {e}"),
-    Ok(tx) => println!("{}", tx.transaction_hash),
 }
 ```
 
-Common error codes:
+`err.code()` works on any `Rail0Error`, and is `None` when the gateway did not answer.
 
-| Code | Cause |
-|------|-------|
-| `PaymentAlreadyExists` | `authorize`/`charge` called twice with the same `payment_id` |
-| `PaymentNotFound` | `payment_id` does not exist |
-| `AuthorizationExpired` | `authorization_expiry` is in the past (capture) |
-| `AuthorizationNotExpired` | `authorization_expiry` has not passed yet (release) |
-| `RefundExpired` | `refund_expiry` is in the past |
-| `InvalidAmount` | `amount` is 0 |
-| `NotPayee` | caller is not `payment.payee` |
+Enums keep a value added by a later gateway in `Unrecognized`, instead of failing the whole answer.
 
----
+### Lists
+
+A list returns a `Page`: `data`, and `meta` with `page`, `per_page`, `total` and `total_pages`. Payments and payouts can also be read by cursor, which stays fast on a large collection:
+
+```rust,no_run
+use rail0::*;
+
+async fn open_payments(client: &Rail0Client) -> Result<()> {
+    let mut filters = PaymentFilters {
+        status: vec![PaymentStatus::Authorized, PaymentStatus::PartiallyCaptured],
+        after: Some(String::new()),
+        ..Default::default()
+    };
+    while filters.after.is_some() {
+        let page = client.payments.list(&filters).await?;
+        for payment in page.data {
+            println!("{} {}", payment.rail0_id, payment.status);
+        }
+        filters.after = page.meta.next_cursor;
+    }
+    Ok(())
+}
+```
+
+`chains`, `tokens`, `payment_methods` and `analytics` return their answer as it is.
+
+## Resources
+
+| | |
+| --- | --- |
+| `client.auth` | `login`, `verify`, `get_nonce`, `prove_address`, `logout`, `revoke`, `revoke_all` |
+| `client.payments` | `create`, `list`, `get`, `update`, `sign`, `transactions`, `get_transaction`, `redrive`, `disputes`, the prepare and submit of each operation, and the generic `prepare`, `submit`, `submit_by_hash` |
+| `client.disputes` | `list` |
+| `client.payment_methods` | `by_account`, `by_address`: what a merchant accepts. No session needed |
+| `client.accounts` | `get`, `update` |
+| `client.wallets` | `list`, `get`, `create`, `update`, `delete`, `balances`, `add_token`, `remove_token`, `enable_token`, `disable_token` |
+| `client.webhooks` | `list`, `create`, `get`, `update`, `delete`, `enable`, `disable`, `rotate_secret`, `reset_circuit`, `test`, `event_callbacks`, `redeliver` |
+| `client.events` | `list`: the same events, to poll |
+| `client.payout_destinations` | `list`, `create`, `get`, `update`, `delete`, `reserves`, `confirm`, `events` |
+| `client.payouts` | `list`, `get`, `events`, `prepare`, `submit`, `resend`, `cancel`, `submit_by_hash`, `sign_and_submit`, `prepare_and_submit` |
+| `client.analytics` | `summary`, `timeseries`, `breakdown` |
+| `client.chains`, `client.tokens` | `list` |
+| `client.health` | `get` |
+
+`resolve_chain(&chains, "arc")` picks one of `chains.list` by slug or id.
+
+### Webhooks
+
+```rust
+use rail0::verify_webhook_signature;
+
+/// `body` is the bytes received, before any parsing.
+fn authentic(body: &[u8], signature: Option<&str>, timestamp: Option<&str>, secret: &str) -> bool {
+    // The headers X-Rail0-Signature and X-Rail0-Timestamp, and the webhook's shared_secret.
+    verify_webhook_signature(body, signature, timestamp, secret)
+}
+```
+
+Answer 401 when it is false. After `rotate_secret`, deliveries also carry `X-Rail0-Signature-Previous`, signed with the old secret for a while ([example](examples/05_webhooks.rs)).
+
+### Payouts
+
+```rust,no_run
+use rail0::*;
+
+async fn cash_out(client: &Rail0Client, key: &PrivateKey, to: &PayoutDestination) -> Result<Payout> {
+    let request = PreparePayoutRequest {
+        destination_id: to.id.clone(),
+        amount: Some("250.00".into()),
+        ..Default::default()
+    };
+    let checks = PayoutChecks {
+        destination: Some(to),
+        decimals: Some(6), // from your own records
+        ..Default::default()
+    };
+    match client.payouts.prepare_and_submit(&request, key, &checks).await {
+        // Signed: it may be on its way.
+        Err(Rail0Error::PayoutSubmit { payout_id, .. }) => client.payouts.get(&payout_id).await,
+        other => other,
+    }
+}
+```
+
+Preparing another payout after a `PayoutSubmit` error can pay twice. A destination must be confirmed with a proof transfer first ([example](examples/06_payouts.rs)).
+
+### Dispute reasons
+
+`DISPUTE_OPEN_REASONS` and `DISPUTE_CLOSE_REASONS` list the codes to send. `lookup_dispute_reason(value, DisputeSide::Open)` turns a code or its on-chain bytes32 into its description.
+
+### Stablecoins
+
+`STABLECOINS`, `chain_info`, `eip3009_tokens` and `eip2612_tokens` are a static table of addresses. What the gateway accepts is `client.tokens.list`, filtered by `active`.
 
 ## Development
 
 ```bash
 cargo test
-
-# Regenerate src/types_gen.rs after an API change:
-# 1. Update the schema in rail0-api (sibling repo),
-#    or set RAIL0_SCHEMA_PATH to point to a local file.
-# 2. Regenerate:
-cargo run --bin generate
-cargo build
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
 ```
 
-## Project structure
+`src/types.rs` and `src/dispute_reasons.rs` are generated from the gateway's OpenAPI: see [`gen/`](gen/README.md).
 
-```text
-src/
-  lib.rs          public re-exports
-  client.rs       Rail0Client
-  merchants.rs    MerchantsClient
-  payments.rs     PaymentsClient
-  types.rs        hand-documented types
-  types_gen.rs    generated types (never hand-edited)
-  signing.rs      EIP-712/EIP-3009 off-chain signing
-  stablecoins.rs  stablecoin address registry
-  http.rs         internal HTTP client (retry, logging)
-  error.rs        Rail0Error
-
-gen/
-  generate.rs     generates types_gen.rs from the schema
-
-Cargo.toml
-```
-
----
+`tests/fixtures/ts_sdk_vectors.json` holds signatures made by the TypeScript SDK: the tests check that this one produces the same bytes.
 
 ## License
 
-[MIT](LICENSE)
+MIT
