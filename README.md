@@ -273,6 +273,27 @@ cargo fmt --check
 
 `tests/fixtures/ts_sdk_vectors.json` holds signatures made by the TypeScript SDK: the tests check that this one produces the same bytes.
 
+## Releasing
+
+A release is an approved pull request: merging it is what publishes. The flow is the one of the other rail0 SDKs.
+
+1. Change pull requests target `release/milestone`, a branch cut from `main`, and are merged into it by the developer. One pull request, `release/milestone` into `main`, carries the release. It is merged with a merge commit, and `release/milestone` is never deleted.
+2. Write a summary at the top of that pull request: what the release brings and what does not change. Then run `bin/release-prepare` on `release/milestone`, clean and pushed. It computes the version from the titles merged since the last tag (a breaking change is a major, `feat` a minor, anything else a patch), bumps `Cargo.toml` and `Cargo.lock`, and writes the title and the release notes. `bin/release-prepare minor` or `X.Y.Z` sets the version by hand, and `--dry-run` writes nothing.
+3. Ask for the review **after** that commit: the approval must be on the final commit, from someone who neither opened the pull request nor wrote any of its changes.
+4. On merge, [`release.yml`](.github/workflows/release.yml) checks the approval, runs the CI on the release commit, publishes to crates.io through Trusted Publishing (no API token exists), then creates the tag `vX.Y.Z`, the GitHub release and the Slack message.
+
+The `New release version` check stays red on a pull request into `main` until it carries a new version. A merge that does not change the version releases nothing. If a run stops halfway, Actions → release → Run workflow, on `main`, resumes it: what is already published or tagged is skipped.
+
+**The first release** needs one step by hand, because crates.io accepts a trusted publisher only for a crate that already exists. Its version must be greater than 0.1.0, which was never published. After the merge the workflow stops at the credentials step, with nothing tagged. An owner then runs `cargo publish --locked` on the release commit, sets the trusted publisher, and resumes the workflow, which adds the tag and the GitHub release.
+
+One-time settings (repository admins):
+
+- environment `release`, deployment limited to `main`;
+- on crates.io, after the first release, the trusted publisher of `rail0`: owner `DrPierlu`, repository `rail0-rust`, workflow `release.yml`, environment `release`;
+- a tag ruleset on `v*`: block updates and deletions, restrict creation to GitHub Actions and admins;
+- branch protection on `main`: a required review and the `ci` checks;
+- the secret `PIPELINE_SLACK_CHANNEL_WEBHOOK_URL`. Without it the release goes through and no message is posted.
+
 ## License
 
 MIT

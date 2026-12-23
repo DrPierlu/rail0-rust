@@ -1,0 +1,332 @@
+# Release the rail0 crate when an approved release pull request merges.
+#
+# Releasing is three steps:
+#   1. bin/release-prepare, on release/milestone, bumps the version (Cargo.toml and Cargo.lock)
+#      and writes the release notes into the body of its open pull request into main;
+#   2. a reviewer who neither opened it nor wrote any of its changes approves it, and it
+#      is merged;
+#   3. this workflow, on that push to main: plan → gate (ci.yml on the release commit)
+#      → publish to crates.io → tag vX.Y.Z + GitHub release → Slack.
+#
+# The reviewed pull request IS the release: the tag is created only by this workflow, only
+# after crates.io accepted the version. A push that does not change the version is a no-op
+# (plan stops), and so is a version set before this workflow existed.
+#
+# Order: publish FIRST, tag after. A failed publish leaves no tag, so the release is
+# simply retried; a failed tag/release step after a successful publish is resumed by
+# "Run workflow" (workflow_dispatch, main only): plan sees the version on crates.io
+# without its tag and does only what is missing.
+#
+# The release commit is the one that SET the version (the release PR's merge), found from
+# history, not the head of main: a resume after other merges still ships exactly the
+# reviewed commit.
+#
+# Trusted Publishing (OIDC): crates.io trusts THIS file (release.yml) in THIS repo, so keep
+# the name. No API token exists anywhere. crates.io accepts a trusted publisher only for a
+# crate that already exists, so the FIRST version is published by hand: see "Releasing" in
+# README.md. One-time setup after it, on crates.io: rail0 → Settings → Trusted Publishing,
+# GitHub owner `DrPierlu`, repository `rail0-rust`, workflow `release.yml`, environment
+# `release`.
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: # resume a release that stopped halfway; refused off main
+
+permissions:
+  contents: read
+
+# One release at a time, never cancelled halfway.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  PACKAGE: rail0
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      publish: ${{ steps.plan.outputs.publish }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      commit: ${{ steps.plan.outputs.commit }}
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::releases run from main only (got ${GITHUB_REF})"
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # history (the commit that set the version) and tags
+
+      - name: What to release
+        id: plan
+        run: |
+          set -euo pipefail
+          version_at() {
+            git show "$1:Cargo.toml" 2>/dev/null | sed -n 's/^version = "\([^"]*\)".*$/\1/p' | head -n 1 || true
+          }
+
+          version="$(version_at HEAD)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Cargo.toml version '$version' is not X.Y.Z"
+            exit 1
+          fi
+          tag="v$version"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+
+          published=false
+          # The sparse index: one JSON line per version. No line, or no file: not published.
+          if curl -fsS "https://index.crates.io/ra/il/$PACKAGE" |
+            jq -es --arg v "$version" 'any(.[]; .vers == $v)' >/dev/null 2>&1; then
+            published=true
+          fi
+          tagged=false
+          git rev-parse -q --verify "refs/tags/$tag" >/dev/null && tagged=true
+
+          if [ "$published" = true ] && [ "$tagged" = true ]; then
+            echo "::notice::$PACKAGE $version is on crates.io and tagged $tag: nothing to release"
+            echo "release=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # The commit that set this version: the newest first-parent commit of main whose
+          # version differs from its parent's.
+          commit=""
+          for c in $(git log --first-parent --format=%H -- Cargo.toml); do
+            if [ "$(version_at "$c")" = "$version" ] && [ "$(version_at "$c^1")" != "$version" ]; then
+              commit="$c"
+              break
+            fi
+          done
+          if [ -z "$commit" ]; then
+            echo "::error::cannot find the commit that set version $version"
+            exit 1
+          fi
+          # The first merge of this workflow into main carries a version nobody released.
+          if ! git cat-file -e "$commit:.github/workflows/release.yml" 2>/dev/null; then
+            echo "::notice::version $version was set before this workflow existed: nothing to release"
+            echo "release=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$tagged" = true ]; then
+            tag_commit="$(git rev-list -n 1 "$tag")"
+            if [ "$tag_commit" != "$commit" ]; then
+              echo "::error::tag $tag is on $tag_commit, but $version was set by $commit"
+              exit 1
+            fi
+          else
+            latest="$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+            if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "${latest#v}" "$version" | sort -V | tail -n 1)" != "$version" ]; then
+              echo "::error::$version is older than the latest tag $latest"
+              exit 1
+            fi
+          fi
+
+          echo "release=true" >>"$GITHUB_OUTPUT"
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
+          if [ "$published" = true ]; then echo "publish=false" >>"$GITHUB_OUTPUT"; else echo "publish=true" >>"$GITHUB_OUTPUT"; fi
+          {
+            echo "### Releasing $PACKAGE $version"
+            echo "- commit: \`$commit\`"
+            echo "- on crates.io already: $published"
+            echo "- tagged already: $tagged"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  # No release without a second person. The commit that set the version must have reached
+  # main through a merged pull request approved, on its final commit, by a reviewer who did
+  # NOT take part in it: not whoever opened it, nor anyone who wrote one of its changes (an
+  # approval followed by a new push, a dismissal or a change request does not count). The
+  # rule, who counts as having taken part included, is .github/release-approval-check,
+  # the same script every rail0 repo that releases runs. Branch protection already asks for
+  # a review, but it only keeps the author out, an admin can bypass it, a bare push to main
+  # has no review at all, and a "Run workflow" resume runs long after the merge: this job
+  # is the check that cannot be skipped, on the exact commit about to ship. Bots never
+  # count as the reviewer.
+  approval:
+    name: Approved by a reviewer who did not take part
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          sparse-checkout: .github
+      - name: Release pull request approved by someone who neither opened it nor wrote its changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+        run: |
+          set -euo pipefail
+          prs="$(gh api "repos/$GITHUB_REPOSITORY/commits/$COMMIT/pulls" \
+            --jq '[.[] | select(.merged_at != null and .base.ref == "main") | .number | tostring] | join(" ")')"
+          if [ -z "$prs" ]; then
+            echo "::error::$COMMIT did not reach main through a merged pull request: a release needs an approved release PR"
+            exit 1
+          fi
+          problems=""
+          for pr in $prs; do
+            if ! answer="$(.github/release-approval-check "$pr")"; then
+              problems="$problems #$pr cannot be checked: $(sed -n 's/^error=//p' <<<"$answer");"
+              continue
+            fi
+            field() { sed -n "s/^$1=//p" <<<"$answer"; }
+            author="$(field author)"; contributors="$(field contributors)"; approvers="$(field approvers)"
+            if [ -n "$approvers" ]; then
+              echo "::notice::#$pr by $author, changes by $contributors, approved by $approvers"
+              echo "- approved: #$pr (opened by $author, changes by $contributors) by $approvers" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            problems="$problems #$pr (opened by $author; changes by: $contributors) has no approval from a reviewer who did not take part, on its final commit;"
+          done
+          echo "::error::no release pull request qualifies:$problems nothing is published"
+          exit 1
+
+  gate:
+    name: CI on the release commit
+    needs: [plan, approval]
+    if: needs.plan.outputs.release == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.plan.outputs.commit }}
+
+  publish:
+    name: Publish, tag, release
+    needs: [plan, approval, gate]
+    runs-on: ubuntu-latest
+    environment:
+      name: release
+      url: https://crates.io/crates/rail0/${{ needs.plan.outputs.version }}
+    permissions:
+      contents: write # the tag and the GitHub release
+      id-token: write # the OIDC token crates.io exchanges for a short-lived one
+      pull-requests: read # the release notes, from the release PR's body
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      COMMIT: ${{ needs.plan.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+
+      - name: Install Rust
+        if: needs.plan.outputs.publish == 'true'
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+        env:
+          RUST_VERSION: "1.100.1" # the one ci.yml checks with
+
+      # Exchanges the OIDC token for a short-lived crates.io one, revoked when the job ends.
+      - name: Trusted Publishing credentials
+        if: needs.plan.outputs.publish == 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish to crates.io
+        if: needs.plan.outputs.publish == 'true'
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+      - name: Release notes from the release pull request
+        id: notes
+        run: |
+          set -euo pipefail
+          # The pull request the release commit came in with — a release-only one
+          # ("chore(release): vX.Y.Z", opened on main) or a feature one whose branch
+          # carried the bump (bin/release-prepare on a branch): the notes are between the
+          # same markers in either.
+          number="$(gh api "repos/$GITHUB_REPOSITORY/commits/$COMMIT/pulls" \
+            --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0].number // empty' || true)"
+          if [ -z "$number" ]; then
+            number="$(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --search "\"chore(release): $TAG\" in:title" \
+              --json number,title --jq '[.[] | select(.title | contains(env.TAG))][0].number // empty' || true)"
+          fi
+          if [ -z "$number" ]; then
+            echo "::notice::no merged release pull request for $TAG found: GitHub generates the notes"
+            exit 0
+          fi
+          gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json body --jq .body >"$RUNNER_TEMP/pr-body.md"
+          awk '/<!-- release-notes:end -->/ { inside = 0 } inside { print } /<!-- release-notes:start -->/ { inside = 1 }' \
+            "$RUNNER_TEMP/pr-body.md" >"$RUNNER_TEMP/notes.md"
+          [ -s "$RUNNER_TEMP/notes.md" ] || cp "$RUNNER_TEMP/pr-body.md" "$RUNNER_TEMP/notes.md"
+          printf '\nRelease pull request: #%s\n' "$number" >>"$RUNNER_TEMP/notes.md"
+          echo "file=$RUNNER_TEMP/notes.md" >>"$GITHUB_OUTPUT"
+
+      # `gh release create --target` creates the tag on the release commit and the
+      # release in one call. Skipped when the release already exists (a resume).
+      - name: Tag and GitHub release
+        env:
+          NOTES_FILE: ${{ steps.notes.outputs.file }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::notice::GitHub release $TAG already exists"
+            exit 0
+          fi
+          if [ -n "${NOTES_FILE:-}" ]; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --title "$TAG" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --title "$TAG" --generate-notes
+          fi
+
+  announce:
+    name: Slack message
+    needs: [plan, publish]
+    if: needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      # The channel: swap the secret here (one place) to post somewhere else.
+      SLACK_WEBHOOK_URL: ${{ secrets.PIPELINE_SLACK_CHANNEL_WEBHOOK_URL }}
+      SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+    steps:
+      - name: No Slack webhook
+        if: env.SLACK_WEBHOOK_URL == ''
+        run: echo "::warning::the Slack webhook secret is not available to this repository; no message posted"
+
+      - name: Post to a Slack channel
+        if: env.SLACK_WEBHOOK_URL != ''
+        uses: slackapi/slack-github-action@v4
+        with:
+          webhook-type: incoming-webhook
+          payload: |
+            {
+            "text": "New release for rail0 SDK for Rust (${{ needs.plan.outputs.tag }})",
+            "blocks": [
+              {
+              "type": "section",
+              "text": {
+                "type": "mrkdwn",
+                "text": ":crab: New release for <https://crates.io/crates/rail0/${{ needs.plan.outputs.version }}|rail0 SDK for Rust>\n*<${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.plan.outputs.tag }}|release notes>*"
+              }
+              },
+              {
+              "type": "section",
+              "fields": [
+                { "type": "mrkdwn", "text": "*Project:*\n<${{ github.server_url }}/${{ github.repository }}|${{ github.event.repository.name }}>" },
+                { "type": "mrkdwn", "text": "*Version:*\n${{ needs.plan.outputs.tag }}" }
+              ]
+              },
+              {
+              "type": "context",
+              "elements": [
+                { "type": "image", "image_url": "${{ github.event.sender.avatar_url }}", "alt_text": "${{ github.event.sender.login }}" },
+                { "type": "mrkdwn", "text": "triggered by *${{ github.event.sender.login }}*" }
+              ]
+              }
+            ]
+            }

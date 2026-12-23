@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://github.com/DrPierlu/rail0-rust"
 keywords = ["rail0", "payments", "stablecoin", "usdc", "ethereum"]
 categories = ["api-bindings", "web-programming"]
-exclude = ["gen", "CLAUDE.md"]
+exclude = [".github", "bin", "gen", "CLAUDE.md"]
 
 [dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
