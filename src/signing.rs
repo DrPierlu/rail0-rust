@@ -1,291 +1,268 @@
-use hex;
-use k256::ecdsa::SigningKey;
-use sha3::{Digest, Keccak256};
+//! Off-chain signing: the EIP-3009 authorizations, and the transactions the gateway prepares.
+//!
+//! Every signer that takes something the gateway built checks it first (`tx_verify`) and refuses
+//! on a mismatch. There is no unchecked form.
 
-use crate::error::Rail0Error;
-use crate::types::{Address, Bytes32, PaymentConfig};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
-// ================================================================
-//  EIP-712 type strings and pre-computed type hashes
-// ================================================================
+use crate::crypto::{hex_to_bytes, keccak256, parse_address, PrivateKey, Signature};
+use crate::error::{Rail0Error, Result};
+use crate::tx_verify::{
+    quantity, verify_payout_transaction, verify_signing_payload, verify_unsigned_transaction,
+    PayoutChecks,
+};
+use crate::types::{PaymentDetail, Payout, Transaction, TransactionOperation};
 
-const DOMAIN_TYPE_STR: &str =
-    "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
-const TRANSFER_TYPE_STR: &str =
-    "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)";
-
-fn domain_typehash() -> [u8; 32] {
-    keccak256(DOMAIN_TYPE_STR.as_bytes())
-}
-
-fn transfer_typehash() -> [u8; 32] {
-    keccak256(TRANSFER_TYPE_STR.as_bytes())
-}
-
-// ================================================================
-//  Public types
-// ================================================================
-
-/// EIP-712 domain of the ERC-20 token (NOT the RAIL0 contract).
-///
-/// For USDC on Base: `name = "USD Coin"`, `version = "2"`, `chain_id = 8453`,
-/// `verifying_contract = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"`.
-#[derive(Debug, Clone)]
-pub struct TokenDomain {
-    /// Token's EIP-712 name, e.g. `"USD Coin"` for USDC.
+/// EIP-712 domain of the token contract (not of RAIL0).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Eip712Domain {
     pub name: String,
-    /// Token's EIP-712 version string, e.g. `"2"` for USDC.
     pub version: String,
     pub chain_id: u64,
-    /// Token contract address used as `verifyingContract` in the domain.
-    pub verifying_contract: Address,
+    pub verifying_contract: String,
 }
 
-/// EIP-3009 `transferWithAuthorization` signature, ready to spread into [`AuthorizeParams`](crate::AuthorizeParams).
-#[derive(Debug, Clone)]
-pub struct Eip3009Signature {
-    /// Recovery identifier (27 or 28).
-    pub v: u8,
-    pub r: Bytes32,
-    pub s: Bytes32,
+/// An EIP-3009 authorization of your own, for the raw signers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Eip3009Message {
+    pub from: String,
+    pub to: String,
+    /// Base units, as a decimal string.
+    pub value: String,
+    pub valid_after: u64,
+    pub valid_before: u64,
+    /// 0x and 64 hex digits.
+    pub nonce: String,
 }
 
-/// Parameters for a raw `transferWithAuthorization` signature.
+/// Checks the gateway's EIP-712 `signing_payload` and signs it, under its own primaryType.
 ///
-/// Prefer [`sign_authorize`] or [`sign_charge`] for typical RAIL0 flows.
-#[derive(Debug, Clone)]
-pub struct SignTransferParams {
-    pub from: Address,
-    /// Recipient of the transfer — the RAIL0 contract address.
-    pub to: Address,
-    /// Amount in token base units (e.g. 6 decimals for USDC). Fits in `u128` for all RAIL0 ops.
-    pub value: u128,
-    /// Earliest timestamp the signature is valid. `None` means 0 (immediate).
-    pub valid_after: Option<u128>,
-    /// Latest timestamp the signature is valid.
-    pub valid_before: u128,
-    /// Unique bytes32 that must not have been used before for this `(from, to)` pair.
-    pub nonce: Bytes32,
+/// [`sign_payment`] and [`sign_refund`] are this call with a clearer name. `payment` and `amount`
+/// are what it is checked against: see [`verify_signing_payload`].
+pub fn sign_signing_payload(
+    key: &PrivateKey,
+    payload: Option<&Value>,
+    payment: &PaymentDetail,
+    amount: Option<&str>,
+) -> Result<Signature> {
+    verify_signing_payload(payload, payment, amount, Some(&key.address()))?;
+    payload
+        .and_then(authorization_digest)
+        .ok_or_else(|| Rail0Error::RefusedToSign("the signing payload is malformed".into()))
+        .and_then(|digest| key.sign_digest(&digest))
 }
 
-/// Parameters for [`sign_authorize`] and [`sign_charge`].
+/// The payer's signature on a payment just created: pass its `to_hex()` to `payments.sign`.
 ///
-/// Obtain `nonce` from the [`create_payment`](crate::PaymentsClient::create_payment)
-/// response: `resp.signing_payload.message.nonce`.
+/// Pass the `amount` you asked for: without it the payload is only held to the amount in the same
+/// answer.
+pub fn sign_payment(
+    key: &PrivateKey,
+    payment: &PaymentDetail,
+    amount: Option<&str>,
+) -> Result<Signature> {
+    sign_signing_payload(key, payment.signing_payload.as_ref(), payment, amount)
+}
+
+/// The payee's signature on phase 1 of a refund, for phase 2: see
+/// [`refund_prepare`](crate::PaymentsClient::refund_prepare).
+pub fn sign_refund(
+    key: &PrivateKey,
+    transaction: &Transaction,
+    payment: &PaymentDetail,
+    amount: &str,
+) -> Result<Signature> {
+    let payload = transaction.signing_payload.as_ref();
+    sign_signing_payload(key, payload, payment, Some(amount))
+}
+
+/// Signs a raw EIP-3009 transferWithAuthorization you built yourself. Nothing is checked.
 ///
-/// The contract hardcodes `validAfter=0` and `validBefore=payment.authorization_expiry`;
-/// these are not configurable by the caller.
-#[derive(Debug, Clone)]
-pub struct SignPaymentParams {
-    /// 32-byte secp256k1 private key of the payer.
-    /// Use [`hex_to_private_key`] to convert from a `0x`-prefixed hex string.
-    pub private_key: Vec<u8>,
-    pub payment: PaymentConfig,
-    /// Amount to pull from the payer, in token base units.
-    pub amount: u128,
-    /// Nonce from `create_payment` response: `resp.signing_payload.message.nonce`.
-    pub nonce: Bytes32,
-    pub contract_address: Address,
-    pub token_domain: TokenDomain,
-}
-
-// ================================================================
-//  Helper: private key conversion
-// ================================================================
-
-/// Decodes a `0x`-prefixed or raw 64-char hex string into 32 raw bytes.
-///
-/// ```no_run
-/// let key = rail0::hex_to_private_key("0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80").unwrap();
-/// ```
-pub fn hex_to_private_key(hex_key: &str) -> Result<Vec<u8>, Rail0Error> {
-    let stripped = hex_key.strip_prefix("0x").unwrap_or(hex_key);
-    let bytes = hex::decode(stripped)
-        .map_err(|e| Rail0Error::InvalidInput(format!("invalid private key hex: {e}")))?;
-    if bytes.len() != 32 {
-        return Err(Rail0Error::InvalidInput(
-            "private key must be exactly 32 bytes".into(),
-        ));
-    }
-    Ok(bytes)
-}
-
-// ================================================================
-//  Internal: keccak256 and ABI encoding
-// ================================================================
-
-pub(crate) fn keccak256(data: &[u8]) -> [u8; 32] {
-    let mut h = Keccak256::new();
-    h.update(data);
-    h.finalize().into()
-}
-
-fn encode_address(addr: &str) -> [u8; 32] {
-    let hex_str = addr.strip_prefix("0x").unwrap_or(addr);
-    let bytes = hex::decode(hex_str).unwrap_or_default();
-    let mut out = [0u8; 32];
-    if bytes.len() <= 20 {
-        out[32 - bytes.len()..].copy_from_slice(&bytes);
-    }
-    out
-}
-
-fn encode_uint256(v: u128) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    out[16..].copy_from_slice(&v.to_be_bytes());
-    out
-}
-
-fn encode_bytes32(h: &str) -> [u8; 32] {
-    let hex_str = h.strip_prefix("0x").unwrap_or(h);
-    let bytes = hex::decode(hex_str).unwrap_or_default();
-    let mut out = [0u8; 32];
-    let len = bytes.len().min(32);
-    out[..len].copy_from_slice(&bytes[..len]);
-    out
-}
-
-// ================================================================
-//  EIP-712 digest construction
-// ================================================================
-
-fn hash_domain_separator(domain: &TokenDomain) -> [u8; 32] {
-    let name_hash = keccak256(domain.name.as_bytes());
-    let version_hash = keccak256(domain.version.as_bytes());
-    let mut encoded = Vec::with_capacity(5 * 32);
-    encoded.extend_from_slice(&domain_typehash());
-    encoded.extend_from_slice(&name_hash);
-    encoded.extend_from_slice(&version_hash);
-    encoded.extend_from_slice(&encode_uint256(domain.chain_id as u128));
-    encoded.extend_from_slice(&encode_address(&domain.verifying_contract));
-    keccak256(&encoded)
-}
-
-fn hash_struct_transfer(
-    from: &str,
-    to: &str,
-    value: u128,
-    valid_after: u128,
-    valid_before: u128,
-    nonce: &str,
-) -> [u8; 32] {
-    let mut encoded = Vec::with_capacity(7 * 32);
-    encoded.extend_from_slice(&transfer_typehash());
-    encoded.extend_from_slice(&encode_address(from));
-    encoded.extend_from_slice(&encode_address(to));
-    encoded.extend_from_slice(&encode_uint256(value));
-    encoded.extend_from_slice(&encode_uint256(valid_after));
-    encoded.extend_from_slice(&encode_uint256(valid_before));
-    encoded.extend_from_slice(&encode_bytes32(nonce));
-    keccak256(&encoded)
-}
-
-fn build_digest(
-    domain: &TokenDomain,
-    from: &str,
-    to: &str,
-    value: u128,
-    valid_after: u128,
-    valid_before: u128,
-    nonce: &str,
-) -> [u8; 32] {
-    let ds = hash_domain_separator(domain);
-    let sh = hash_struct_transfer(from, to, value, valid_after, valid_before, nonce);
-    let mut msg = [0u8; 66];
-    msg[0] = 0x19;
-    msg[1] = 0x01;
-    msg[2..34].copy_from_slice(&ds);
-    msg[34..66].copy_from_slice(&sh);
-    keccak256(&msg)
-}
-
-// ================================================================
-//  Core signing
-// ================================================================
-
-fn do_sign(private_key: &[u8], digest: &[u8; 32]) -> Result<Eip3009Signature, Rail0Error> {
-    let signing_key = SigningKey::from_slice(private_key)
-        .map_err(|e| Rail0Error::Sign(e.to_string()))?;
-
-    let (sig, recovery_id) = signing_key
-        .sign_prehash_recoverable(digest)
-        .map_err(|e| Rail0Error::Sign(e.to_string()))?;
-
-    let v = recovery_id.to_byte() + 27;
-    let sig_bytes = sig.to_bytes();
-    let r = format!("0x{}", hex::encode(&sig_bytes[..32]));
-    let s = format!("0x{}", hex::encode(&sig_bytes[32..]));
-    Ok(Eip3009Signature { v, r, s })
-}
-
-// ================================================================
-//  Public signing API
-// ================================================================
-
-/// Signs a raw EIP-3009 `transferWithAuthorization` message.
-///
-/// For RAIL0 payment flows prefer [`sign_authorize`] or [`sign_charge`], which derive
-/// `from`, `to`, and `valid_before` automatically from the [`PaymentConfig`] struct.
+/// Not for a RAIL0 payment: use [`sign_payment`].
 pub fn sign_transfer_with_authorization(
-    private_key: &[u8],
-    domain: &TokenDomain,
-    params: SignTransferParams,
-) -> Result<Eip3009Signature, Rail0Error> {
-    let valid_after = params.valid_after.unwrap_or(0);
-    let digest = build_digest(
-        domain,
-        &params.from,
-        &params.to,
-        params.value,
-        valid_after,
-        params.valid_before,
-        &params.nonce,
-    );
-    do_sign(private_key, &digest)
+    key: &PrivateKey,
+    domain: &Eip712Domain,
+    message: &Eip3009Message,
+) -> Result<Signature> {
+    sign_raw(key, "TransferWithAuthorization", domain, message)
 }
 
-/// Signs the EIP-3009 payload required by an `authorize` call.
-///
-/// The nonce comes from `create_payment` response: `resp.signing_payload.message.nonce`.
+/// Same as [`sign_transfer_with_authorization`], for receiveWithAuthorization.
+pub fn sign_receive_with_authorization(
+    key: &PrivateKey,
+    domain: &Eip712Domain,
+    message: &Eip3009Message,
+) -> Result<Signature> {
+    sign_raw(key, "ReceiveWithAuthorization", domain, message)
+}
+
+fn sign_raw(
+    key: &PrivateKey,
+    primary_type: &str,
+    domain: &Eip712Domain,
+    message: &Eip3009Message,
+) -> Result<Signature> {
+    let payload = json!({"primaryType": primary_type, "domain": domain, "message": message});
+    authorization_digest(&payload)
+        .ok_or_else(|| Rail0Error::InvalidInput("malformed address, value or nonce".into()))
+        .and_then(|digest| key.sign_digest(&digest))
+}
+
+/// The EIP-712 digest of an EIP-3009 authorization. None when a field cannot be encoded.
+fn authorization_digest(payload: &Value) -> Option<[u8; 32]> {
+    let (domain, message) = (&payload["domain"], &payload["message"]);
+    let hash = |value: &Value| Some(keccak256(value.as_str()?.as_bytes()));
+    let address = |value: &Value| {
+        let mut word = [0; 32];
+        word[12..].copy_from_slice(&parse_address(value.as_str()?)?);
+        Some(word)
+    };
+    let uint = |value: &Value| quantity(value).map(|n| n.0);
+
+    let separator = keccak256(
+        &[
+            keccak256(
+                b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+            ),
+            hash(&domain["name"])?,
+            hash(&domain["version"])?,
+            uint(&domain["chainId"])?,
+            address(&domain["verifyingContract"])?,
+        ]
+        .concat(),
+    );
+    let typehash = keccak256(
+        format!(
+            "{}(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,\
+             bytes32 nonce)",
+            payload["primaryType"].as_str()?
+        )
+        .as_bytes(),
+    );
+    let message = keccak256(
+        &[
+            typehash,
+            address(&message["from"])?,
+            address(&message["to"])?,
+            uint(&message["value"])?,
+            uint(&message["validAfter"])?,
+            uint(&message["validBefore"])?,
+            hex_to_bytes(message["nonce"].as_str()?)?.try_into().ok()?,
+        ]
+        .concat(),
+    );
+    Some(keccak256(
+        &[&b"\x19\x01"[..], &separator, &message].concat(),
+    ))
+}
+
+/// Checks the transaction a prepare returned and signs it. Returns the raw 0x hex to submit.
 ///
 /// ```no_run
 /// # use rail0::*;
-/// # async fn example(client: &Rail0Client) {
-/// # let payment: PaymentConfig = todo!();
-/// # let create_resp: CreatePaymentResponse = todo!();
-/// let key = hex_to_private_key("0xYourPrivateKey").unwrap();
-/// let sig = sign_authorize(&SignPaymentParams {
-///     private_key: key,
-///     payment,
-///     amount: 50_000_000,
-///     nonce: create_resp.signing_payload.message.nonce,
-///     contract_address: create_resp.rail0_contract,
-///     token_domain: TokenDomain {
-///         name: create_resp.signing_payload.domain.name,
-///         version: create_resp.signing_payload.domain.version,
-///         chain_id: create_resp.signing_payload.domain.chain_id as u64,
-///         verifying_contract: create_resp.signing_payload.domain.verifying_contract,
-///     },
-/// }).unwrap();
+/// # async fn run(merchant: Rail0Client, key: PrivateKey, id: &str) -> Result<()> {
+/// let payment = merchant.payments.get(id).await?;
+/// let prepared = merchant.payments.capture_prepare(id, "50.00", None).await?;
+/// let raw = sign_transaction(
+///     &key,
+///     &prepared,
+///     &payment,
+///     TransactionOperation::Capture,
+///     Some("50.00"),
+/// )?;
+/// merchant.payments.capture(id, &raw).await?;
+/// # Ok(())
 /// # }
 /// ```
-pub fn sign_authorize(params: &SignPaymentParams) -> Result<Eip3009Signature, Rail0Error> {
-    let digest = build_digest(
-        &params.token_domain,
-        &params.payment.payer,
-        &params.contract_address,
-        params.amount,
-        0,
-        params.payment.authorization_expiry as u128,
-        &params.nonce,
-    );
-    do_sign(&params.private_key, &digest)
+///
+/// `amount` is required for a capture and a refund. See [`verify_unsigned_transaction`].
+pub fn sign_transaction(
+    key: &PrivateKey,
+    prepared: &Transaction,
+    payment: &PaymentDetail,
+    operation: impl Into<TransactionOperation>,
+    amount: Option<&str>,
+) -> Result<String> {
+    let unsigned = prepared.unsigned_transaction.as_deref();
+    let signer = key.address();
+    let tx = verify_unsigned_transaction(unsigned, payment, operation, amount, Some(&signer))?;
+    sign_eip1559(key, &tx)
 }
 
-/// Signs the EIP-3009 payload required by a `charge` call.
+/// Checks a prepared payout's transfer and signs it. Returns the raw 0x hex to submit.
 ///
-/// Use the nonce from `create_payment` response (`signing_payload.message.nonce`),
-/// obtained with `mode: "charge"` to get a charge-specific nonce.
-pub fn sign_charge(params: &SignPaymentParams) -> Result<Eip3009Signature, Rail0Error> {
-    sign_authorize(params)
+/// See [`verify_payout_transaction`]. `payouts.prepare_and_submit` does the whole sequence.
+pub fn sign_payout_transaction(
+    key: &PrivateKey,
+    payout: &Payout,
+    checks: &PayoutChecks<'_>,
+) -> Result<String> {
+    let tx = verify_payout_transaction(payout, checks, Some(&key.address()))?;
+    sign_eip1559(key, &tx)
+}
+
+/// The type-2 signer. Its callers have verified `tx`, recipient included.
+fn sign_eip1559(key: &PrivateKey, tx: &Value) -> Result<String> {
+    let fields = eip1559_fields(tx)
+        .ok_or_else(|| Rail0Error::RefusedToSign("the unsigned transaction is malformed".into()))?;
+    let digest = keccak256(&[&[2], &rlp_list(&fields)[..]].concat());
+    let signature = key.sign_digest(&digest)?;
+    let signed = [
+        fields,
+        rlp_uint(&[signature.v - 27]),
+        rlp_uint(&signature.r),
+        rlp_uint(&signature.s),
+    ]
+    .concat();
+    Ok(format!("0x02{}", hex::encode(rlp_list(&signed))))
+}
+
+/// The nine fields, RLP-encoded one after the other. None when one cannot be read.
+fn eip1559_fields(tx: &Value) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for name in [
+        "chain_id",
+        "nonce",
+        "max_priority_fee_per_gas",
+        "max_fee_per_gas",
+        "gas_limit",
+    ] {
+        out.extend(rlp_uint(&quantity(&tx[name])?.0));
+    }
+    out.extend(rlp_bytes(&parse_address(tx["to"].as_str()?)?));
+    out.extend(rlp_bytes(&[])); // value: verified to be zero
+    out.extend(rlp_bytes(&hex_to_bytes(tx["data"].as_str()?)?));
+    out.extend(rlp_list(&[])); // access list
+    Some(out)
+}
+
+fn rlp_bytes(bytes: &[u8]) -> Vec<u8> {
+    match bytes {
+        [byte] if *byte < 0x80 => vec![*byte],
+        _ => [&rlp_header(bytes.len(), 0x80)[..], bytes].concat(),
+    }
+}
+
+/// A big-endian integer, without its leading zeros. 0 is empty.
+fn rlp_uint(bytes: &[u8]) -> Vec<u8> {
+    let zeros = bytes.iter().take_while(|b| **b == 0).count();
+    rlp_bytes(&bytes[zeros..])
+}
+
+/// A list, from its items already encoded and joined.
+fn rlp_list(items: &[u8]) -> Vec<u8> {
+    [&rlp_header(items.len(), 0xc0)[..], items].concat()
+}
+
+fn rlp_header(length: usize, offset: u8) -> Vec<u8> {
+    if length < 56 {
+        return vec![offset + length as u8];
+    }
+    let size = length.to_be_bytes();
+    let zeros = size.iter().take_while(|b| **b == 0).count();
+    let size = &size[zeros..];
+    [&[offset + 55 + size.len() as u8], size].concat()
 }

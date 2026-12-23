@@ -1,0 +1,17 @@
+[package]
+name = "rail0-gen"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Its own workspace, so that it still runs when the SDK does not compile.
+[workspace]
+
+[[bin]]
+name = "generate"
+path = "generate.rs"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+sha3 = "0.10"
+hex = "0.4"
