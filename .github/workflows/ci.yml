@@ -1,0 +1,68 @@
+# Format, lint, document, test and package on every push and pull request.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # release.yml calls this as its gate, on the exact commit it is about to publish.
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to check (default: the commit of the triggering event)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  # Pinned: a new clippy must not turn a release red. Update it here and in release.yml.
+  RUST_VERSION: "1.100.1"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }} # empty outside workflow_call: the event's own commit
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_VERSION"
+
+      - name: Format
+        run: cargo fmt --check && cargo fmt --check --manifest-path gen/Cargo.toml
+
+      - name: Lint (clippy)
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path gen/Cargo.toml -- -D warnings
+
+      - name: Test (README and examples included)
+        run: cargo test --locked
+
+      - name: Documentation
+        run: cargo doc --locked --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      # What release.yml uploads: a crate that cannot be packaged must fail here and not in
+      # the publish job.
+      - name: Package
+        run: cargo package --locked
+
+  # bin/release-prepare opens every release pull request; its test drives it against a
+  # throwaway repository (no network, no GitHub), refusals and full runs included.
+  release-prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - run: bin/release-prepare-test
+
+# NOTE: src/types.rs is generated from the gateway's openapi.json, which lives in a
+# private repository, so its staleness cannot be checked from here.
